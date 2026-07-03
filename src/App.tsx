@@ -356,6 +356,7 @@ interface TaskDepartmentGroupsProps {
   setSelectedTask: (task: Task) => void;
   setIsTaskDetailModalOpen: (open: boolean) => void;
   setTasks: React.Dispatch<React.SetStateAction<Task[]>>;
+  currentUserPermissions: string[];
 }
 
 const TaskDepartmentGroups = React.memo(({
@@ -372,13 +373,19 @@ const TaskDepartmentGroups = React.memo(({
   openTaskModal,
   setSelectedTask,
   setIsTaskDetailModalOpen,
-  setTasks
+  setTasks,
+  currentUserPermissions = []
 }: TaskDepartmentGroupsProps) => {
   // 1. Get all groups that belong to this department
   const departmentGroups = React.useMemo(() => {
     return groups.filter(g => g.category === department)
-      .filter(g => isSystemAdmin || g.id === currentUser.groupId);
-  }, [groups, department, isSystemAdmin, currentUser.groupId]);
+      .filter(g => {
+        if (isSystemAdmin) return true;
+        if (department === 'marketing' && currentUserPermissions.includes('VIEW_MARKETING')) return true;
+        if (department === 'rnd' && currentUserPermissions.includes('VIEW_RND')) return true;
+        return g.id === currentUser.groupId;
+      });
+  }, [groups, department, isSystemAdmin, currentUser.groupId, currentUserPermissions]);
 
   // 2. Find any tasks belonging to this department that have unassigned/unknown group
   const taskGroupIds = React.useMemo(() => {
@@ -394,11 +401,14 @@ const TaskDepartmentGroups = React.memo(({
       ...departmentGroups.map(g => g.id),
       ...Array.from(taskGroupIds).filter(id => id === 'unassigned' || !groups.find(g => g.id === id && g.category !== department))
     ]));
-    if (!isSystemAdmin) {
+    const hasViewPermission = isSystemAdmin ||
+      (department === 'marketing' && currentUserPermissions.includes('VIEW_MARKETING')) ||
+      (department === 'rnd' && currentUserPermissions.includes('VIEW_RND'));
+    if (!hasViewPermission) {
       ids = ids.filter(id => id === currentUser.groupId);
     }
     return ids;
-  }, [departmentGroups, taskGroupIds, groups, department, isSystemAdmin, currentUser.groupId]);
+  }, [departmentGroups, taskGroupIds, groups, department, isSystemAdmin, currentUser.groupId, currentUserPermissions]);
 
   const selectedGroupId = selectedTaskGroupIds[department] || allGroupIds[0];
   const groupId = allGroupIds.includes(selectedGroupId) ? selectedGroupId : allGroupIds[0];
@@ -417,7 +427,10 @@ const TaskDepartmentGroups = React.memo(({
     const taskMembersIds = groupTasks.map(t => t.assigneeId);
     let ids = Array.from(new Set([...groupMembersList.map(m => m.id), ...taskMembersIds]));
 
-    const canViewAllInGroup = isSystemAdmin || (currentUser.roles.includes('组长') && currentUser.groupId === groupId);
+    const canViewAllInGroup = isSystemAdmin || 
+      (department === 'marketing' && currentUserPermissions.includes('VIEW_MARKETING')) ||
+      (department === 'rnd' && currentUserPermissions.includes('VIEW_RND')) ||
+      (currentUser.roles.includes('组长') && currentUser.groupId === groupId);
     if (!canViewAllInGroup) {
       ids = ids.filter(id => id === currentUser.id);
     }
@@ -479,7 +492,7 @@ const TaskDepartmentGroups = React.memo(({
     });
 
     return ids;
-  }, [members, groupId, department, groupTasks, isSystemAdmin, currentUser.roles, currentUser.groupId, currentUser.id, outcomes]);
+  }, [members, groupId, department, groupTasks, isSystemAdmin, currentUser.roles, currentUser.groupId, currentUser.id, outcomes, currentUserPermissions]);
 
   if (allGroupIds.length === 0) {
     return <p className="text-sm opacity-50 italic px-2">暂无进行中的任务或无权限查看</p>;
@@ -5656,6 +5669,7 @@ alter table system_settings disable row level security;
                   setSelectedTask={setSelectedTask}
                   setIsTaskDetailModalOpen={setIsTaskDetailModalOpen}
                   setTasks={setTasks}
+                  currentUserPermissions={currentUserPermissions}
                 />
               </div>
             )}
@@ -5726,6 +5740,7 @@ alter table system_settings disable row level security;
                   setSelectedTask={setSelectedTask}
                   setIsTaskDetailModalOpen={setIsTaskDetailModalOpen}
                   setTasks={setTasks}
+                  currentUserPermissions={currentUserPermissions}
                 />
               </div>
             )}
