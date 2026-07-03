@@ -3160,7 +3160,7 @@ alter table system_settings disable row level security;
 
   const handleGoalSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (currentUser.department !== 'marketing' || !currentUser.roles.includes('组长')) {
+    if (!canEditMarketingGoal) {
       return;
     }
     const newPlans: Plan[] = [];
@@ -3343,7 +3343,7 @@ alter table system_settings disable row level security;
   const handleReleaseGoalSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!releaseGoalForm.title || !releaseGoalForm.groupId || !releaseGoalForm.targetMonth || !releaseGoalForm.targetDate) return;
-    const isRndLeader = currentUser.department === 'rnd' && currentUser.roles.includes('组长') && currentUser.groupId === releaseGoalForm.groupId;
+    const isRndLeader = isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') || (currentUser?.department === 'rnd' && currentUser?.roles.includes('组长') && currentUser?.groupId === releaseGoalForm.groupId);
     if (!isRndLeader) {
       return;
     }
@@ -3383,7 +3383,7 @@ alter table system_settings disable row level security;
   const deleteReleaseGoal = async (id: string) => {
     const goal = releaseGoals.find(g => g.id === id);
     if (!goal) return;
-    const isRndLeader = currentUser.department === 'rnd' && currentUser.roles.includes('组长') && currentUser.groupId === goal.groupId;
+    const isRndLeader = isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') || (currentUser?.department === 'rnd' && currentUser?.roles.includes('组长') && currentUser?.groupId === goal.groupId);
     if (!isRndLeader) return;
 
     try {
@@ -3932,6 +3932,93 @@ alter table system_settings disable row level security;
   const weekStart = startOfWeek(currentWeekDate, { weekStartsOn: 1 });
   const weekEnd = endOfWeek(currentWeekDate, { weekStartsOn: 1 });
 
+  const stripHtml = (html: string) => {
+    if (!html) return '';
+    return html
+      .replace(/<[^>]*>/g, '')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .trim();
+  };
+
+  const taskStatusMap: Record<Status, string> = {
+    not_started: '未开始',
+    in_progress: '进行中',
+    completed: '已完成',
+    delayed: '已延期'
+  };
+
+  const handleExportWeeklyTasks = () => {
+    if (!currentUser) {
+      showToast('请先登录以导出周报', 'error');
+      return;
+    }
+
+    // 1. Determine which tasks to export based on currentView
+    const deptTasks = currentView === 'marketing' ? marketingTasks : rndTasks;
+    // Filter to only include tasks assigned to the current user
+    const userTasks = deptTasks.filter(t => t.assigneeId === currentUser.id);
+
+    if (userTasks.length === 0) {
+      showToast('本周您没有待办任务，无需导出', 'info');
+      return;
+    }
+
+    const deptName = currentView === 'marketing' ? '市场开拓序列' : '产品研发序列';
+    
+    // 2. Format week details
+    const weekLabel = `第${currentWeekNum}周_${format(weekStart, 'MMdd')}-${format(weekEnd, 'MMdd')}`;
+    const filename = `${currentUser.name}_${deptName}_个人周报_${weekLabel}.csv`;
+    
+    // 3. Define headers
+    const headers = ['小组', '负责人', '任务名称', '关联项目', '状态', '预计进度', '实际进度', '计划开始', '计划截止', '产出成果'];
+    
+    // 4. Construct rows
+    const rows = userTasks.map(t => {
+      const assignee = members.find(m => m.id === t.assigneeId);
+      const group = groups.find(g => g.id === assignee?.groupId);
+      const groupName = group ? group.name : '未分组';
+      const assigneeName = assignee ? assignee.name : '未知';
+      
+      const statusLabel = taskStatusMap[t.status] || t.status;
+      const plannedProgressStr = t.plannedProgress !== undefined ? `${t.plannedProgress}%` : '-';
+      const actualProgressStr = `${t.progress}%`;
+      const outcomeText = t.outcome ? stripHtml(t.outcome).replace(/"/g, '""') : '';
+      
+      return [
+        groupName,
+        assigneeName,
+        t.title.replace(/"/g, '""'),
+        (t.projectName || '').replace(/"/g, '""'),
+        statusLabel,
+        plannedProgressStr,
+        actualProgressStr,
+        t.startDate || '',
+        t.endDate || '',
+        outcomeText
+      ];
+    });
+    
+    // 5. Build CSV string
+    const csvContent = [
+      headers.join(','),
+      ...rows.map(row => row.map(val => `"${val}"`).join(','))
+    ].join('\n');
+    
+    // 6. Create downloadable Blob with UTF-8 BOM
+    const blob = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF]), csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', filename);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    showToast('周报导出成功！', 'success');
+  };
+
   // Project tracking data is no longer linked to global dashboard metrics
   const isMarketingCleared = false;
 
@@ -4041,7 +4128,8 @@ alter table system_settings disable row level security;
   const PIE_COLORS = ['#d1d5db', '#3f3f46', '#22c55e'];
 
   // R&D Release Stats Calculation
-  const rndVisibleGroupsList = groups.filter(g => g.category === 'rnd' && (isSystemAdmin || g.id === currentUser?.groupId));
+  const rndVisibleGroupsList = groups.filter(g => g.category === 'rnd' && (isSystemAdmin || currentUserPermissions.includes('VIEW_RND') || g.id === currentUser?.groupId));
+  const canEditMarketingGoal = isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') || (currentUser?.department === 'marketing' && currentUser?.roles.includes('组长'));
   const currentMonthReleaseGoals = releaseGoals.filter(g => g.targetMonth === selectedMonth && rndVisibleGroupsList.some(vg => vg.id === g.groupId));
   
   const rndReleaseStats = {
@@ -4573,10 +4661,10 @@ alter table system_settings disable row level security;
                     ))}
                   </div>
                 )}
-                 {currentView === 'marketing' && (currentUser.department === 'marketing' && currentUser.roles.includes('组长')) && (
+                 {currentView === 'marketing' && canEditMarketingGoal && (
                   <button 
                     onClick={openGoalModal}
-                    className="text-[9px] border-2 border-[#1A1A1A] px-3 py-1.5 uppercase tracking-widest font-bold rounded-xl bg-white hover:bg-[#1A1A1A] hover:text-white transition-colors cursor-pointer shrink-0 shadow-[2px_2px_0px_#1A1A1A]"
+                    className="text-[9px] border border-[#1A1A1A]/10 hover:border-[#1A1A1A]/30 px-3 py-1.5 uppercase tracking-widest font-bold rounded-xl bg-white text-[#1A1A1A] hover:bg-[#1A1A1A] hover:text-white transition-all duration-200 cursor-pointer shrink-0 shadow-sm"
                   >
                     设定市场指标
                   </button>
@@ -4724,8 +4812,8 @@ alter table system_settings disable row level security;
                           </div>
                           <div className="flex items-center gap-2">
                             <span className="text-xs font-mono font-bold">{pct}%</span>
-                            {(currentUser.department === 'marketing' && currentUser.roles.includes('组长')) && (
-                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[8px] uppercase border border-[#1A1A1A] bg-white rounded-md px-1.5 py-0.5 transition-opacity cursor-pointer shadow-sm hover:bg-[#1A1A1A] hover:text-white">录入</button>
+                            {canEditMarketingGoal && (
+                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[9px] font-bold bg-[#1A1A1A]/5 hover:bg-[#1A1A1A] text-[#1A1A1A] hover:text-white rounded-lg px-2 py-0.5 transition-all duration-200 cursor-pointer">录入</button>
                             )}
                           </div>
                         </div>
@@ -4752,8 +4840,8 @@ alter table system_settings disable row level security;
                           </div>
                           <div className="flex items-center gap-2">
                             <span className="text-xs font-mono font-bold">{pct}%</span>
-                            {(currentUser.department === 'marketing' && currentUser.roles.includes('组长')) && (
-                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[8px] uppercase border border-[#1A1A1A] bg-white rounded-md px-1.5 py-0.5 transition-opacity cursor-pointer shadow-sm hover:bg-[#1A1A1A] hover:text-white">录入</button>
+                            {canEditMarketingGoal && (
+                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[9px] font-bold bg-[#1A1A1A]/5 hover:bg-[#1A1A1A] text-[#1A1A1A] hover:text-white rounded-lg px-2 py-0.5 transition-all duration-200 cursor-pointer">录入</button>
                             )}
                           </div>
                         </div>
@@ -4780,8 +4868,8 @@ alter table system_settings disable row level security;
                           </div>
                           <div className="flex items-center gap-2">
                             <span className="text-xs font-mono font-bold">{pct}%</span>
-                            {(currentUser.department === 'marketing' && currentUser.roles.includes('组长')) && (
-                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[8px] uppercase border border-[#1A1A1A] bg-white rounded-md px-1.5 py-0.5 transition-opacity cursor-pointer shadow-sm hover:bg-[#1A1A1A] hover:text-white">录入</button>
+                            {canEditMarketingGoal && (
+                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[9px] font-bold bg-[#1A1A1A]/5 hover:bg-[#1A1A1A] text-[#1A1A1A] hover:text-white rounded-lg px-2 py-0.5 transition-all duration-200 cursor-pointer">录入</button>
                             )}
                           </div>
                         </div>
@@ -4808,8 +4896,8 @@ alter table system_settings disable row level security;
                           </div>
                           <div className="flex items-center gap-2">
                             <span className="text-xs font-mono font-bold">{pct}%</span>
-                            {(currentUser.department === 'marketing' && currentUser.roles.includes('组长')) && (
-                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[8px] uppercase border border-[#1A1A1A] bg-white rounded-md px-1.5 py-0.5 transition-opacity cursor-pointer shadow-sm hover:bg-[#1A1A1A] hover:text-white">录入</button>
+                            {canEditMarketingGoal && (
+                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[9px] font-bold bg-[#1A1A1A]/5 hover:bg-[#1A1A1A] text-[#1A1A1A] hover:text-white rounded-lg px-2 py-0.5 transition-all duration-200 cursor-pointer">录入</button>
                             )}
                           </div>
                         </div>
@@ -4836,8 +4924,8 @@ alter table system_settings disable row level security;
                           </div>
                           <div className="flex items-center gap-2">
                             <span className="text-xs font-mono font-bold">{pct}%</span>
-                            {(currentUser.department === 'marketing' && currentUser.roles.includes('组长')) && (
-                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[8px] uppercase border border-[#1A1A1A] bg-white rounded-md px-1.5 py-0.5 transition-opacity cursor-pointer shadow-sm hover:bg-[#1A1A1A] hover:text-white">录入</button>
+                            {canEditMarketingGoal && (
+                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[9px] font-bold bg-[#1A1A1A]/5 hover:bg-[#1A1A1A] text-[#1A1A1A] hover:text-white rounded-lg px-2 py-0.5 transition-all duration-200 cursor-pointer">录入</button>
                             )}
                           </div>
                         </div>
@@ -4865,8 +4953,8 @@ alter table system_settings disable row level security;
                           </div>
                           <div className="flex items-center gap-2">
                             <span className={`text-xs font-mono font-bold ${isOver ? 'text-red-500 animate-pulse' : ''}`}>{pct}%</span>
-                            {(currentUser.department === 'marketing' && currentUser.roles.includes('组长')) && (
-                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[8px] uppercase border border-[#1A1A1A] bg-white rounded-md px-1.5 py-0.5 transition-opacity cursor-pointer shadow-sm hover:bg-[#1A1A1A] hover:text-white">录入</button>
+                            {canEditMarketingGoal && (
+                              <button onClick={openGoalModal} className="opacity-100 sm:opacity-0 group-hover:opacity-100 whitespace-nowrap text-[9px] font-bold bg-[#1A1A1A]/5 hover:bg-[#1A1A1A] text-[#1A1A1A] hover:text-white rounded-lg px-2 py-0.5 transition-all duration-200 cursor-pointer">录入</button>
                             )}
                           </div>
                         </div>
@@ -4892,15 +4980,15 @@ alter table system_settings disable row level security;
                     <span className="w-1.5 h-1.5 bg-indigo-500 rounded-full animate-pulse"></span>
                     {selectedMonth} 上线产品数据看板
                   </h3>
-                  {(currentUser.department === 'rnd' && currentUser.roles.includes('组长')) && (
+                  {(isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') || (currentUser?.department === 'rnd' && currentUser?.roles.includes('组长'))) && (
                     <button onClick={() => {
                       setEditingReleaseGoal(null);
                       setReleaseGoalForm({
                         title: '', targetMonth: selectedMonth, targetDate: '', status: 'planned', 
-                        groupId: currentUser.groupId
+                        groupId: currentUser?.groupId || ''
                       });
                       setIsReleaseGoalModalOpen(true);
-                    }} className="text-[9px] border-2 border-[#1A1A1A] px-3 py-1.5 uppercase tracking-widest font-bold rounded-xl bg-white hover:bg-[#1A1A1A] hover:text-white transition-all duration-200 cursor-pointer shadow-[2px_2px_0px_#1A1A1A]">
+                    }} className="text-[9px] border border-[#1A1A1A]/10 hover:border-[#1A1A1A]/30 px-3 py-1.5 uppercase tracking-widest font-bold rounded-xl bg-white text-[#1A1A1A] hover:bg-[#1A1A1A] hover:text-white transition-all duration-200 cursor-pointer shadow-sm">
                       设定发布目标
                     </button>
                   )}
@@ -4944,10 +5032,10 @@ alter table system_settings disable row level security;
                 </div>
 
                 <div className="flex flex-col gap-3">
-                  {releaseGoals.filter(g => g.targetMonth === selectedMonth && (isSystemAdmin || currentUser.groupId === g.groupId)).length > 0 ? (
-                    pruneDuplicates(releaseGoals.filter(g => g.targetMonth === selectedMonth && (isSystemAdmin || currentUser.groupId === g.groupId))).map(goal => {
+                  {releaseGoals.filter(g => g.targetMonth === selectedMonth && (isSystemAdmin || currentUserPermissions.includes('VIEW_RND') || currentUser?.groupId === g.groupId)).length > 0 ? (
+                    pruneDuplicates(releaseGoals.filter(g => g.targetMonth === selectedMonth && (isSystemAdmin || currentUserPermissions.includes('VIEW_RND') || currentUser?.groupId === g.groupId))).map(goal => {
                       const group = groups.find(g => g.id === goal.groupId);
-                      const canEdit = currentUser.groupId === goal.groupId && currentUser.roles.includes('组长');
+                      const canEdit = isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') || (currentUser?.groupId === goal.groupId && currentUser?.roles.includes('组长'));
                       return (
                         <div key={goal.id} className="bg-white border border-[#1A1A1A]/10 p-4 rounded-2xl hover:shadow-md hover:border-[#1A1A1A]/30 transition-all duration-200 group relative cursor-pointer" onClick={() => {
                           if (!canEdit) return;
@@ -4956,9 +5044,13 @@ alter table system_settings disable row level security;
                           setIsReleaseGoalModalOpen(true);
                         }}>
                           {canEdit && (
-                            <div className="absolute top-3 right-3 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                              <button onClick={(e) => { e.stopPropagation(); deleteReleaseGoal(goal.id); }} className="text-[#1A1A1A]/50 hover:text-red-600 text-sm font-bold bg-black/5 hover:bg-red-50 w-5 h-5 flex items-center justify-center rounded-full transition-colors">×</button>
-                            </div>
+                            <button 
+                              onClick={(e) => { e.stopPropagation(); deleteReleaseGoal(goal.id); }} 
+                              className="absolute -top-1.5 -right-1.5 z-10 opacity-0 group-hover:opacity-100 shadow-[0_2px_8px_rgba(0,0,0,0.12)] border border-black/10 bg-white text-[#1A1A1A]/50 hover:text-red-600 hover:bg-red-50 hover:scale-105 active:scale-95 w-6 h-6 flex items-center justify-center rounded-full transition-all duration-200 font-bold text-sm"
+                              title="删除目标"
+                            >
+                              ×
+                            </button>
                           )}
                           <div className="flex items-start justify-between gap-3 mb-2">
                              <div className="flex flex-col gap-1 w-full overflow-hidden">
@@ -5170,10 +5262,10 @@ alter table system_settings disable row level security;
             ) : (
               <div className="space-y-8">
               {(currentView === 'dashboard' ? groups : groups.filter(g => g.category === currentView))
-                .filter(g => currentView === 'dashboard' || isSystemAdmin || currentUser.groupId === g.id)
+                .filter(g => currentView === 'dashboard' || isSystemAdmin || (currentView === 'marketing' && currentUserPermissions.includes('VIEW_MARKETING')) || (currentView === 'rnd' && currentUserPermissions.includes('VIEW_RND')) || currentUser?.groupId === g.id)
                 .map(group => {
                 const storageKey = `${group.id}_${currentView === 'dashboard' ? selectedQuarter : selectedMonth}`;
-                const canEditGoal = currentUser.roles.includes('组长') && currentUser.groupId === group.id;
+                const canEditGoal = isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') || (currentUser?.roles.includes('组长') && currentUser?.groupId === group.id);
                 return (
                 <div key={group.id} className="space-y-3 relative group">
                   <div className="flex justify-between items-center">
@@ -5512,26 +5604,36 @@ alter table system_settings disable row level security;
                     </div>
                   </div>
                   
-                  <div className="flex items-center gap-1 bg-[#1A1A1A]/5 p-1 rounded-full border border-[#1A1A1A]/10">
-                    <button 
-                      onClick={() => setCurrentWeekDate(subWeeks(currentWeekDate, 1))}
-                      className="p-1.5 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
-                      title="上周"
+                  <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-1 bg-[#1A1A1A]/5 p-1 rounded-full border border-[#1A1A1A]/10">
+                      <button 
+                        onClick={() => setCurrentWeekDate(subWeeks(currentWeekDate, 1))}
+                        className="p-1.5 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
+                        title="上周"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="m15 18-6-6 6-6"/></svg>
+                      </button>
+                      <button 
+                        onClick={() => setCurrentWeekDate(new Date())}
+                        className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-widest border-x border-[#1A1A1A]/10 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
+                      >
+                        返回本周
+                      </button>
+                      <button 
+                        onClick={() => setCurrentWeekDate(addWeeks(currentWeekDate, 1))}
+                        className="p-1.5 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
+                        title="下周"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="m9 18 6-6-6-6"/></svg>
+                      </button>
+                    </div>
+                    <button
+                      onClick={handleExportWeeklyTasks}
+                      className="flex items-center gap-1.5 px-3 py-2 text-[10px] font-bold uppercase tracking-widest border border-[#1A1A1A]/10 hover:border-[#1A1A1A]/30 bg-white hover:bg-[#1A1A1A] hover:text-white rounded-full transition-all duration-200 cursor-pointer shadow-sm shrink-0"
+                      title="导出本周任务与成果"
                     >
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="m15 18-6-6 6-6"/></svg>
-                    </button>
-                    <button 
-                      onClick={() => setCurrentWeekDate(new Date())}
-                      className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-widest border-x border-[#1A1A1A]/10 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
-                    >
-                      返回本周
-                    </button>
-                    <button 
-                      onClick={() => setCurrentWeekDate(addWeeks(currentWeekDate, 1))}
-                      className="p-1.5 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
-                      title="下周"
-                    >
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="m9 18 6-6-6-6"/></svg>
+                      <Download className="w-3.5 h-3.5" />
+                      <span>导出周报</span>
                     </button>
                   </div>
                 </div>
@@ -5572,26 +5674,36 @@ alter table system_settings disable row level security;
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1 bg-[#1A1A1A]/5 p-1 rounded-full border border-[#1A1A1A]/10">
-                    <button 
-                      onClick={() => setCurrentWeekDate(subWeeks(currentWeekDate, 1))}
-                      className="p-1.5 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
-                      title="上周"
+                  <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-1 bg-[#1A1A1A]/5 p-1 rounded-full border border-[#1A1A1A]/10">
+                      <button 
+                        onClick={() => setCurrentWeekDate(subWeeks(currentWeekDate, 1))}
+                        className="p-1.5 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
+                        title="上周"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="m15 18-6-6 6-6"/></svg>
+                      </button>
+                      <button 
+                        onClick={() => setCurrentWeekDate(new Date())}
+                        className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-widest border-x border-[#1A1A1A]/10 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
+                      >
+                        返回本周
+                      </button>
+                      <button 
+                        onClick={() => setCurrentWeekDate(addWeeks(currentWeekDate, 1))}
+                        className="p-1.5 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
+                        title="下周"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="m9 18 6-6-6-6"/></svg>
+                      </button>
+                    </div>
+                    <button
+                      onClick={handleExportWeeklyTasks}
+                      className="flex items-center gap-1.5 px-3 py-2 text-[10px] font-bold uppercase tracking-widest border border-[#1A1A1A]/10 hover:border-[#1A1A1A]/30 bg-white hover:bg-[#1A1A1A] hover:text-white rounded-full transition-all duration-200 cursor-pointer shadow-sm shrink-0"
+                      title="导出本周任务与成果"
                     >
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="m15 18-6-6 6-6"/></svg>
-                    </button>
-                    <button 
-                      onClick={() => setCurrentWeekDate(new Date())}
-                      className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-widest border-x border-[#1A1A1A]/10 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
-                    >
-                      返回本周
-                    </button>
-                    <button 
-                      onClick={() => setCurrentWeekDate(addWeeks(currentWeekDate, 1))}
-                      className="p-1.5 hover:bg-[#1A1A1A]/10 transition-colors rounded-full"
-                      title="下周"
-                    >
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="m9 18 6-6-6-6"/></svg>
+                      <Download className="w-3.5 h-3.5" />
+                      <span>导出周报</span>
                     </button>
                   </div>
                 </div>
@@ -6251,10 +6363,10 @@ alter table system_settings disable row level security;
                   onChange={(e) => setReleaseGoalForm({...releaseGoalForm, groupId: e.target.value})} 
                   className="w-full bg-transparent border-b border-[#1A1A1A]/30 focus:border-[#1A1A1A] outline-none py-1 text-sm font-mono pb-2"
                   required
-                  disabled={!isSystemAdmin}
+                  disabled={!(isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL'))}
                 >
                   <option value="" disabled>--请选择小组--</option>
-                  {(isSystemAdmin ? groups.filter(g => g.category === 'rnd') : groups.filter(g => g.id === currentUser.groupId)).map(g => (
+                  {(isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') ? groups.filter(g => g.category === 'rnd') : groups.filter(g => g.id === currentUser?.groupId)).map(g => (
                     <option key={g.id} value={g.id}>{g.name}</option>
                   ))}
                 </select>
