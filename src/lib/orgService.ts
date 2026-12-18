@@ -3,6 +3,35 @@ import { generateId } from './utils';
 
 let orgPromise: Promise<string> | null = null;
 
+function isConnectivityError(msg: string): boolean {
+  return (
+    msg.includes('Failed to fetch') ||
+    msg.includes('Load failed') ||
+    msg.includes('NetworkError') ||
+    msg.includes('UPSTREAM_UNREACHABLE') ||
+    msg.includes('不可达') ||
+    msg.includes('连接失败') ||
+    msg.includes('超时')
+  );
+}
+
+function formatOrgError(error: { message?: string; code?: string }): Error {
+  const msg = error.message || String(error);
+  if (msg.includes('security policy') || error.code === '42501') {
+    return new Error(
+      'Supabase 权限拒绝 (RLS受阻): 请前往 Supabase Dashboard 选择 Authentication -> Policies，关闭 organizations 表的 Row Level Security (RLS) 或添加允许匿名访问的策略。详情: ' + msg
+    );
+  }
+  if (isConnectivityError(msg)) {
+    return new Error(
+      msg.includes('Supabase')
+        ? msg
+        : `无法连接到 Supabase 云服务（${msg}）。请检查 Supabase 项目是否已暂停、VITE_SUPABASE_URL 配置是否正确，或点击下方按钮使用本地离线模式。`
+    );
+  }
+  return new Error(msg);
+}
+
 export async function getOrganizationId(): Promise<string> {
   if (!isSupabaseConfigured) return 'local-mock-org';
   
@@ -16,6 +45,12 @@ export async function getOrganizationId(): Promise<string> {
         if (!error && data && data.length > 0) {
           return cachedOrgId;
         }
+        if (error) {
+          const msg = error.message || '';
+          if (isConnectivityError(msg) || msg.includes('security policy') || error.code === '42501') {
+            throw formatOrgError(error);
+          }
+        }
       }
       
       // If no valid cached org, try to get ANY organization
@@ -24,15 +59,15 @@ export async function getOrganizationId(): Promise<string> {
         localStorage.setItem('current_org_id', data[0].id);
         return data[0].id;
       }
+      if (error) {
+        throw formatOrgError(error);
+      }
       
       const newOrgId = generateId();
       const { error: insertError } = await supabase.from('organizations').insert({ id: newOrgId, name: '默认组织' });
       
       if (insertError) {
-        if (insertError.message?.includes('security policy') || insertError.code === '42501') {
-            throw new Error('Supabase 权限拒绝 (RLS受阻): 请前往 Supabase Dashboard 选择 Authentication -> Policies，关闭 organizations 表的 Row Level Security (RLS) 或添加允许匿名访问的策略。详情: ' + insertError.message);
-        }
-        throw new Error('Failed to create organization: ' + insertError.message);
+        throw formatOrgError(insertError);
       }
       
       localStorage.setItem('current_org_id', newOrgId);

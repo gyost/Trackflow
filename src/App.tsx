@@ -3344,7 +3344,8 @@ export default function App() {
 
   if (dataError) {
     const isRlsError = dataError.includes('RLS受阻') || dataError.includes('row-level security');
-    const isMissingColumn = dataError.includes('Could not find') || dataError.includes('schema cache') || dataError.includes('column') || dataError.includes('relation');
+    const isConnectivityError = dataError.includes('Failed to fetch') || dataError.includes('不可达') || dataError.includes('无法连接') || dataError.includes('连接失败') || dataError.includes('超时') || dataError.includes('UPSTREAM_UNREACHABLE');
+    const isMissingColumn = !isConnectivityError && (dataError.includes('Could not find') || dataError.includes('schema cache') || dataError.includes('column') || dataError.includes('relation'));
     const columnNameMatch = dataError.match(/column ["']([^"']+)["']/i) || dataError.match(/column ([^ ]+)/i) || dataError.match(/'([^']+)' column/i);
     const tableNameMatch = dataError.match(/relation ["']([^"']+)["']/i) || dataError.match(/of ["']([^"']+)["']/i) || dataError.match(/of '([^']+)'/i);
     const colName = columnNameMatch ? columnNameMatch[1] : '缺失字段';
@@ -3354,11 +3355,24 @@ export default function App() {
        <div className="min-h-screen flex flex-col items-center justify-center p-6 bg-[#FDFCFB] text-center">
           <div className="w-12 h-12 rounded-full bg-red-100 text-red-500 flex items-center justify-center mb-4">
             <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
             </svg>
           </div>
-          <h2 className="text-xl font-bold mb-2">{isRlsError ? 'Supabase 权限限制 (RLS受阻)' : '数据加载失败'}</h2>
-          <p className="opacity-70 mb-4 max-w-lg text-left">{dataError}</p>
+          <h2 className="text-xl font-bold mb-2">
+            {isRlsError ? 'Supabase 权限限制 (RLS受阻)' : isConnectivityError ? 'Supabase 云端连接失败' : '数据加载失败'}
+          </h2>
+          <p className="opacity-70 mb-4 max-w-lg text-left break-words">{dataError}</p>
+
+          {isConnectivityError && (
+            <div className="mt-2 mb-4 bg-amber-50 border border-amber-200 p-4 rounded-xl text-left max-w-xl w-full text-sm text-amber-950 space-y-2">
+              <p className="font-bold">💡 排查建议（已自动尝试浏览器直连与服务端代理）：</p>
+              <ul className="list-disc pl-5 space-y-1 text-xs leading-relaxed">
+                <li><strong>Supabase 项目已暂停：</strong>免费版项目超过 7 天无活动会自动暂停，导致域名无法访问。请登录 <a href="https://supabase.com/dashboard" target="_blank" rel="noreferrer" className="underline font-semibold">Supabase Dashboard</a> 点击 <strong>Restore project</strong> 恢复项目。</li>
+                <li><strong>检查环境变量：</strong>确认 <code>VITE_SUPABASE_URL</code> 与 <code>VITE_SUPABASE_ANON_KEY</code> 填写正确且无多余空格。</li>
+                <li><strong>离线使用：</strong>若暂不需要云端数据库，可点击下方按钮立即切换至本地演示模式正常使用全部功能。</li>
+              </ul>
+            </div>
+          )}
           
           {isMissingColumn && (
              <div className="mt-4 mb-4 bg-gray-100 p-4 rounded-xl text-left max-w-2xl w-full text-[#1A1A1A]">

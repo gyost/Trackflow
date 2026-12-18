@@ -5,13 +5,108 @@ import dotenv from "dotenv";
 import path from "path";
 import cors from "cors";
 
+dotenv.config({ path: ".env.local" });
 dotenv.config();
 
 const app = express();
 const PORT = 3000;
 
-app.use(express.json());
 app.use(cors());
+
+function getNormalizedSupabaseTarget(): string | null {
+  const raw = process.env.VITE_SUPABASE_URL?.trim().replace(/^["']|["']$/g, "");
+  if (!raw || raw === "your-project-url") return null;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    const cleanPath = u.pathname.replace(/\/rest\/v1\/?$/, "").replace(/\/+$/, "");
+    return `${u.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
+// Server-side proxy for Supabase REST requests when browser direct access fails (e.g. network/CORS/firewall)
+app.all("/api/supabase-proxy/*", express.raw({ type: "*/*", limit: "20mb" }), async (req, res) => {
+  const targetBase = getNormalizedSupabaseTarget();
+  if (!targetBase) {
+    return res.status(503).json({
+      code: "PROXY_NOT_CONFIGURED",
+      message: "服务端未配置有效的 VITE_SUPABASE_URL",
+    });
+  }
+
+  const forwardSuffix = req.originalUrl.replace(/^\/api\/supabase-proxy/, "");
+  if (!forwardSuffix.startsWith("/") || forwardSuffix.startsWith("//")) {
+    return res.status(400).json({ code: "INVALID_PATH", message: "Invalid proxy path" });
+  }
+
+  const targetUrl = `${targetBase}${forwardSuffix}`;
+  const allowedReqHeaders = [
+    "apikey",
+    "authorization",
+    "content-type",
+    "accept",
+    "prefer",
+    "range",
+    "x-client-info",
+    "accept-profile",
+    "content-profile",
+    "x-supabase-api-version",
+  ];
+  const headers: Record<string, string> = {};
+  for (const h of allowedReqHeaders) {
+    const v = req.headers[h];
+    if (typeof v === "string" && v.length > 0) {
+      headers[h] = v;
+    }
+  }
+  if (!headers["apikey"] && process.env.VITE_SUPABASE_ANON_KEY) {
+    headers["apikey"] = process.env.VITE_SUPABASE_ANON_KEY.trim().replace(/^["']|["']$/g, "");
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const hasBody = !["GET", "HEAD"].includes(req.method.toUpperCase());
+    const bodyPayload = hasBody && Buffer.isBuffer(req.body) && req.body.length > 0 ? req.body : undefined;
+    const upstream = await fetch(targetUrl, {
+      method: req.method,
+      headers,
+      body: bodyPayload,
+      signal: controller.signal,
+    });
+
+    res.status(upstream.status);
+    const allowedResHeaders = [
+      "content-type",
+      "content-range",
+      "location",
+      "x-total-count",
+      "preference-applied",
+    ];
+    for (const h of allowedResHeaders) {
+      const val = upstream.headers.get(h);
+      if (val) res.setHeader(h, val);
+    }
+
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    return res.send(buf);
+  } catch (err: any) {
+    const causeCode = err?.cause?.code || err?.code || "";
+    const detail = err?.name === "AbortError"
+      ? "连接 Supabase 超时 (15秒)"
+      : (causeCode ? `${err?.message || "Failed to fetch"} (${causeCode})` : (err?.message || String(err)));
+    return res.status(502).json({
+      code: "UPSTREAM_UNREACHABLE",
+      message: `Supabase 云服务不可达（项目可能已暂停、域名无法解析或网络受阻）: ${detail}`,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+app.use(express.json());
 
 // SQLite Implementation
 const db = new Database("syncplan.db");
