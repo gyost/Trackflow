@@ -127,6 +127,7 @@ export interface Task {
   actualEndDate?: string;
   endDate: string;
   outcome?: string; // 产出成果
+  dependencies?: string[];
 }
 
 export interface ReleaseGoal {

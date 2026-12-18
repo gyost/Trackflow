@@ -13,7 +13,8 @@ import {
   subWeeks, 
   isSameWeek, 
   parseISO,
-  getISOWeek
+  getISOWeek,
+  addDays
 } from 'date-fns';
 import { zhCN } from 'date-fns/locale';
 import { BarChart, Bar, AreaChart, Area, PieChart, Pie, Cell, ResponsiveContainer, XAxis, YAxis, CartesianGrid, Tooltip, Legend } from 'recharts';
@@ -341,6 +342,14 @@ const MemberTaskCard = React.memo(({
 });
 MemberTaskCard.displayName = 'MemberTaskCard';
 
+interface DependencyLine {
+  fromTaskId: string;
+  toTaskId: string;
+  path: string;
+  isHighlighted: boolean;
+  isActive: boolean;
+}
+
 interface TaskDepartmentGroupsProps {
   tasks: Task[];
   department: 'marketing' | 'rnd';
@@ -357,6 +366,7 @@ interface TaskDepartmentGroupsProps {
   setIsTaskDetailModalOpen: (open: boolean) => void;
   setTasks: React.Dispatch<React.SetStateAction<Task[]>>;
   currentUserPermissions: string[];
+  currentWeekDate?: Date;
 }
 
 const TaskDepartmentGroups = React.memo(({
@@ -374,8 +384,178 @@ const TaskDepartmentGroups = React.memo(({
   setSelectedTask,
   setIsTaskDetailModalOpen,
   setTasks,
-  currentUserPermissions = []
+  currentUserPermissions = [],
+  currentWeekDate
 }: TaskDepartmentGroupsProps) => {
+  const [viewMode, setViewMode] = React.useState<'list' | 'gantt'>('list');
+  const [zoomMode, setZoomMode] = React.useState<'week' | 'month' | 'quarter'>('week');
+
+  const formatDateISO = React.useCallback((d: Date): string => {
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }, []);
+
+  const timelineRange = React.useMemo(() => {
+    const baseDate = currentWeekDate || new Date();
+    if (zoomMode === 'week') {
+      const start = startOfWeek(baseDate, { weekStartsOn: 1 });
+      const list: Date[] = [];
+      for (let i = 0; i < 7; i++) {
+        const d = new Date(start);
+        d.setDate(d.getDate() + i);
+        list.push(d);
+      }
+      return { start, end: list[6], list, type: 'day' as const };
+    } else if (zoomMode === 'month') {
+      const start = new Date(baseDate.getFullYear(), baseDate.getMonth(), 1);
+      const end = new Date(baseDate.getFullYear(), baseDate.getMonth() + 1, 0);
+      const list: Date[] = [];
+      const totalDays = end.getDate();
+      for (let i = 0; i < totalDays; i++) {
+        const d = new Date(start);
+        d.setDate(d.getDate() + i);
+        list.push(d);
+      }
+      return { start, end, list, type: 'day' as const };
+    } else {
+      const quarterStartMonth = Math.floor(baseDate.getMonth() / 3) * 3;
+      const start = new Date(baseDate.getFullYear(), quarterStartMonth, 1);
+      const firstWeekStart = startOfWeek(start, { weekStartsOn: 1 });
+      const list: Date[] = [];
+      for (let i = 0; i < 13; i++) {
+        const d = new Date(firstWeekStart);
+        d.setDate(d.getDate() + i * 7);
+        list.push(d);
+      }
+      const lastWeekStart = list[12];
+      const end = new Date(lastWeekStart.getTime() + 7 * 24 * 3600 * 1000 - 1);
+      return { start: firstWeekStart, end, list, type: 'week' as const };
+    }
+  }, [zoomMode, currentWeekDate]);
+
+  const getOverlapInfo = React.useCallback((task: Task) => {
+    const sStr = task.startDate || task.endDate;
+    const eStr = task.endDate;
+    if (!sStr || !eStr) return null;
+
+    const timelineList = timelineRange.list;
+    const type = timelineRange.type;
+
+    const firstDate = timelineList[0];
+    const lastDate = timelineList[timelineList.length - 1];
+
+    let startIdx = -1;
+    let endIdx = -1;
+
+    if (type === 'day') {
+      const listStr = timelineList.map(d => formatDateISO(d));
+      const sDate = sStr;
+      const eDate = eStr;
+
+      if (eDate < listStr[0] || sDate > listStr[listStr.length - 1]) {
+        return null;
+      }
+
+      startIdx = listStr.indexOf(sDate);
+      if (startIdx === -1) {
+        if (sDate < listStr[0]) startIdx = 0;
+        else startIdx = listStr.length;
+      }
+
+      endIdx = listStr.indexOf(eDate);
+      if (endIdx === -1) {
+        if (eDate > listStr[listStr.length - 1]) endIdx = listStr.length - 1;
+        else endIdx = 0;
+      }
+    } else {
+      const sTime = parseISO(sStr).getTime();
+      const eTime = parseISO(eStr).getTime();
+
+      const timelineStartMs = firstDate.getTime();
+      const lastWeekEnd = new Date(lastDate);
+      lastWeekEnd.setDate(lastWeekEnd.getDate() + 7);
+      const timelineEndMs = lastWeekEnd.getTime();
+
+      if (eTime < timelineStartMs || sTime > timelineEndMs) {
+        return null;
+      }
+
+      for (let i = 0; i < timelineList.length; i++) {
+        const colStart = timelineList[i].getTime();
+        const colEnd = colStart + 7 * 24 * 3600 * 1000;
+        if (sTime >= colStart && sTime < colEnd) {
+          startIdx = i;
+          break;
+        }
+      }
+      if (startIdx === -1) {
+        if (sTime < timelineStartMs) startIdx = 0;
+        else startIdx = timelineList.length;
+      }
+
+      for (let i = 0; i < timelineList.length; i++) {
+        const colStart = timelineList[i].getTime();
+        const colEnd = colStart + 7 * 24 * 3600 * 1000;
+        if (eTime >= colStart && eTime < colEnd) {
+          endIdx = i;
+          break;
+        }
+      }
+      if (endIdx === -1) {
+        if (eTime > timelineEndMs) endIdx = timelineList.length - 1;
+        else endIdx = 0;
+      }
+    }
+
+    const visualStart = Math.max(0, startIdx);
+    const visualEnd = Math.min(timelineList.length - 1, endIdx);
+    const span = Math.max(1, visualEnd - visualStart + 1);
+
+    const totalCols = timelineList.length;
+    const leftPercent = (visualStart * 100) / totalCols;
+    const widthPercent = (span * 100) / totalCols;
+
+    return {
+      visualStart,
+      visualEnd,
+      span,
+      leftPercent,
+      widthPercent,
+      startsBefore: sStr < formatDateISO(firstDate),
+      endsAfter: type === 'day' 
+        ? eStr > formatDateISO(lastDate)
+        : parseISO(eStr).getTime() >= (lastDate.getTime() + 7 * 24 * 3600 * 1000)
+    };
+  }, [timelineRange, formatDateISO]);
+
+  const detectConflicts = React.useCallback((memberTasks: Task[]) => {
+    const conflicts: Record<string, boolean> = {};
+    for (let i = 0; i < memberTasks.length; i++) {
+      const t1 = memberTasks[i];
+      const s1 = t1.startDate || t1.endDate;
+      const e1 = t1.endDate;
+      if (!s1 || !e1) continue;
+      
+      for (let j = i + 1; j < memberTasks.length; j++) {
+        const t2 = memberTasks[j];
+        const s2 = t2.startDate || t2.endDate;
+        const e2 = t2.endDate;
+        if (!s2 || !e2) continue;
+        
+        const maxStart = s1 > s2 ? s1 : s2;
+        const minEnd = e1 < e2 ? e1 : e2;
+        
+        if (maxStart <= minEnd) {
+          conflicts[t1.id] = true;
+          conflicts[t2.id] = true;
+        }
+      }
+    }
+    return conflicts;
+  }, []);
+
   // 1. Get all groups that belong to this department
   const departmentGroups = React.useMemo(() => {
     return groups.filter(g => g.category === department)
@@ -420,6 +600,122 @@ const TaskDepartmentGroups = React.memo(({
       return (member?.groupId || 'unassigned') === groupId;
     });
   }, [tasks, members, groupId]);
+
+  const [hoveredTaskId, setHoveredTaskId] = React.useState<string | null>(null);
+  const [dependencyLines, setDependencyLines] = React.useState<DependencyLine[]>([]);
+
+  // Calculate dependency lines coordinates dynamically based on task bar elements in the DOM
+  const updateLines = React.useCallback(() => {
+    if (viewMode !== 'gantt' || department !== 'rnd') return;
+    const container = document.getElementById('gantt-rows-container');
+    if (!container) return;
+
+    const containerRect = container.getBoundingClientRect();
+    const lines: DependencyLine[] = [];
+
+    // Helper to recursively find the active dependency chain (all predecessors and descendants)
+    const activeChainSet = new Set<string>();
+    if (hoveredTaskId) {
+      const getChain = (targetId: string, visited = new Set<string>()): Set<string> => {
+        visited.add(targetId);
+        const t = groupTasks.find(x => x.id === targetId);
+        if (t && t.dependencies) {
+          for (const depId of t.dependencies) {
+            if (!visited.has(depId)) {
+              getChain(depId, visited);
+            }
+          }
+        }
+        for (const x of groupTasks) {
+          if (x.dependencies && x.dependencies.includes(targetId)) {
+            if (!visited.has(x.id)) {
+              getChain(x.id, visited);
+            }
+          }
+        }
+        return visited;
+      };
+      getChain(hoveredTaskId, activeChainSet);
+    }
+
+    for (const task of groupTasks) {
+      if (!task.dependencies || task.dependencies.length === 0) continue;
+
+      const barB = document.getElementById(`gantt-bar-task-${task.id}`);
+      if (!barB) continue;
+
+      for (const depId of task.dependencies) {
+        const barA = document.getElementById(`gantt-bar-task-${depId}`);
+        if (!barA) continue;
+
+        const rectA = barA.getBoundingClientRect();
+        const rectB = barB.getBoundingClientRect();
+
+        // Coordinates relative to the gantt-rows-container
+        const startX = rectA.right - containerRect.left;
+        const startY = rectA.top - containerRect.top + rectA.height / 2;
+
+        const endX = rectB.left - containerRect.left;
+        const endY = rectB.top - containerRect.top + rectB.height / 2;
+
+        // Draw elegant cubic bezier curves for a smooth flow path
+        const controlOffset = Math.max(30, Math.abs(endX - startX) * 0.4);
+        const path = `M ${startX} ${startY} C ${startX + controlOffset} ${startY}, ${endX - controlOffset} ${endY}, ${endX} ${endY}`;
+
+        const isLineInActiveChain = hoveredTaskId !== null && activeChainSet.has(task.id) && activeChainSet.has(depId);
+
+        lines.push({
+          fromTaskId: depId,
+          toTaskId: task.id,
+          path,
+          isHighlighted: hoveredTaskId !== null,
+          isActive: isLineInActiveChain
+        });
+      }
+    }
+
+    setDependencyLines(lines);
+  }, [groupTasks, viewMode, department, hoveredTaskId]);
+
+  React.useEffect(() => {
+    if (viewMode === 'gantt' && department === 'rnd') {
+      updateLines();
+      // Schedule another update to ensure elements have finished rendering and coordinates are fully accurate
+      const timer = setTimeout(updateLines, 100);
+      window.addEventListener('resize', updateLines);
+      
+      return () => {
+        clearTimeout(timer);
+        window.removeEventListener('resize', updateLines);
+      };
+    }
+  }, [viewMode, zoomMode, currentWeekDate, groupTasks, hoveredTaskId, updateLines]);
+
+  // Compute active chain for highlighting task bars
+  const activeChain = React.useMemo(() => {
+    if (!hoveredTaskId) return new Set<string>();
+    const chain = new Set<string>();
+    const getChain = (targetId: string, visited = new Set<string>()): Set<string> => {
+      visited.add(targetId);
+      const t = groupTasks.find(x => x.id === targetId);
+      if (t && t.dependencies) {
+        for (const depId of t.dependencies) {
+          if (!visited.has(depId)) {
+            getChain(depId, visited);
+          }
+        }
+      }
+      for (const x of groupTasks) {
+        if (x.dependencies && x.dependencies.includes(targetId)) {
+          if (!visited.has(x.id)) {
+            getChain(x.id, visited);
+          }
+        }
+      }
+      return visited;
+    };
+    return getChain(hoveredTaskId, chain);
+  }, [hoveredTaskId, groupTasks]);
 
   const groupMembers = React.useMemo(() => {
     if (!groupId) return [];
@@ -499,15 +795,16 @@ const TaskDepartmentGroups = React.memo(({
   }
 
   return (
-    <div className="space-y-6">
-      <div className="border-b border-[#1A1A1A]/10 flex overflow-x-auto custom-scrollbar hide-scrollbar-on-mobile mb-6">
-        <div className="flex gap-6 min-w-max px-2">
+    <div className="space-y-6" id="task-dept-groups-wrapper">
+      <div className="border-b border-[#1A1A1A]/10 flex flex-col sm:flex-row justify-between items-center sm:items-end gap-4 mb-6 pb-2 sm:pb-0" id="dept-groups-header">
+        <div className="flex overflow-x-auto custom-scrollbar hide-scrollbar-on-mobile gap-6 min-w-max px-2 w-full sm:w-auto" id="all-groups-tabs">
           {allGroupIds.map(id => {
             const name = id === 'unassigned' ? '未分组' : (groups.find(g => g.id === id)?.name || '未知小组');
             const isSelected = groupId === id;
             return (
               <button
                 key={id}
+                id={`group-tab-btn-${id}`}
                 type="button"
                 onClick={() => setSelectedTaskGroupIds(prev => ({ ...prev, [department]: id }))}
                 className={`text-[12px] font-bold uppercase tracking-widest pb-3 px-1 transition-all border-b-2 whitespace-nowrap ${isSelected ? 'border-[#1A1A1A] text-[#1A1A1A]' : 'border-transparent text-[#1A1A1A]/40 hover:text-[#1A1A1A]/80'}`}
@@ -517,13 +814,353 @@ const TaskDepartmentGroups = React.memo(({
             );
           })}
         </div>
+        
+        {/* Toggle switch for R&D view */}
+        {department === 'rnd' && (
+          <div className="flex items-center gap-1 bg-[#1A1A1A]/5 p-1 rounded-full border border-[#1A1A1A]/10 self-center sm:self-end mb-2 sm:mb-[10px] shrink-0 shadow-sm" id="rnd-view-mode-selector">
+            <button
+              id="gantt-mode-list-btn"
+              type="button"
+              onClick={() => setViewMode('list')}
+              className={`flex items-center justify-center gap-1.5 px-4 py-1.5 sm:px-3 sm:py-1 text-[11px] sm:text-[10px] font-bold uppercase tracking-widest rounded-full transition-all active:scale-95 ${viewMode === 'list' ? 'bg-[#1A1A1A] text-white shadow-md' : 'text-[#1A1A1A]/60 hover:text-[#1A1A1A] hover:bg-[#1A1A1A]/5'}`}
+            >
+              <ClipboardList className="w-3.5 h-3.5" />
+              <span>列表模式</span>
+            </button>
+            <button
+              id="gantt-mode-chart-btn"
+              type="button"
+              onClick={() => setViewMode('gantt')}
+              className={`flex items-center justify-center gap-1.5 px-4 py-1.5 sm:px-3 sm:py-1 text-[11px] sm:text-[10px] font-bold uppercase tracking-widest rounded-full transition-all active:scale-95 ${viewMode === 'gantt' ? 'bg-[#1A1A1A] text-white shadow-md' : 'text-[#1A1A1A]/60 hover:text-[#1A1A1A] hover:bg-[#1A1A1A]/5'}`}
+            >
+              <Trello className="w-3.5 h-3.5 rotate-90" />
+              <span>甘特图</span>
+            </button>
+          </div>
+        )}
       </div>
 
-      <div key={groupId}>
+      <div key={groupId} id={`group-content-container-${groupId}`}>
         {groupMembers.length === 0 ? (
-          <p className="text-sm opacity-50 italic px-2">该小组暂无进行中的任务</p>
+          <p className="text-sm opacity-50 italic px-2" id="no-tasks-message">该小组暂无进行中的任务</p>
+        ) : (department === 'rnd' && viewMode === 'gantt') ? (
+          <div className="bg-white border border-[#1A1A1A]/10 rounded-2xl p-4 sm:p-6 shadow-sm overflow-x-auto" id="rnd-gantt-container">
+            {/* Legend & Zoom Control Toolbar */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[#1A1A1A]/10 pb-4 mb-6" id="gantt-control-toolbar">
+              <div className="flex flex-wrap items-center gap-2" id="gantt-scale-buttons">
+                <span className="text-xs font-bold text-zinc-500 mr-1.5">时间轴缩放:</span>
+                <button
+                  id="gantt-scale-week"
+                  type="button"
+                  onClick={() => setZoomMode('week')}
+                  className={`px-3 py-1 text-xs font-medium rounded-lg transition-all border ${zoomMode === 'week' ? 'bg-[#1A1A1A] text-white border-[#1A1A1A]' : 'bg-white text-zinc-600 border-zinc-200 hover:border-zinc-300 hover:text-zinc-950'}`}
+                >
+                  周视图 (7天)
+                </button>
+                <button
+                  id="gantt-scale-month"
+                  type="button"
+                  onClick={() => setZoomMode('month')}
+                  className={`px-3 py-1 text-xs font-medium rounded-lg transition-all border ${zoomMode === 'month' ? 'bg-[#1A1A1A] text-white border-[#1A1A1A]' : 'bg-white text-zinc-600 border-zinc-200 hover:border-zinc-300 hover:text-zinc-950'}`}
+                >
+                  月视图 (本月)
+                </button>
+                <button
+                  id="gantt-scale-quarter"
+                  type="button"
+                  onClick={() => setZoomMode('quarter')}
+                  className={`px-3 py-1 text-xs font-medium rounded-lg transition-all border ${zoomMode === 'quarter' ? 'bg-[#1A1A1A] text-white border-[#1A1A1A]' : 'bg-white text-zinc-600 border-zinc-200 hover:border-zinc-300 hover:text-zinc-950'}`}
+                >
+                  季度视图 (13周)
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 text-xs" id="gantt-legend">
+                <span className="flex items-center gap-1.5 text-zinc-500">
+                  <span className="w-3 h-3 bg-zinc-50 border border-dashed border-zinc-300 rounded"></span> 未开始
+                </span>
+                <span className="flex items-center gap-1.5 text-zinc-500">
+                  <span className="w-3 h-3 bg-zinc-900 rounded"></span> 进行中
+                </span>
+                <span className="flex items-center gap-1.5 text-zinc-500">
+                  <span className="w-3 h-3 bg-emerald-100 border border-emerald-200 rounded"></span> 已完成
+                </span>
+                <span className="flex items-center gap-1.5 text-amber-600 font-medium">
+                  <span className="w-3 h-3 bg-amber-100 border border-amber-500 rounded"></span> 时间冲突
+                </span>
+              </div>
+            </div>
+
+            {/* Gantt Main Board */}
+            <div className={`space-y-4 ${zoomMode === 'week' ? 'min-w-[800px]' : zoomMode === 'month' ? 'min-w-[1200px]' : 'min-w-[1000px]'}`} id="gantt-main-board">
+              {/* Timeline Header */}
+              <div className="flex border-b border-[#1A1A1A]/15 pb-2.5" id="gantt-timeline-header">
+                {/* Left Header Corner */}
+                <div className="w-48 pr-4 font-bold text-xs uppercase tracking-wider text-zinc-500">
+                  小组成员
+                </div>
+                {/* Timeline Columns */}
+                <div className="flex-1 flex text-center">
+                  {timelineRange.list.map((day, i) => {
+                    const isToday = format(new Date(), 'yyyy-MM-dd') === formatDateISO(day);
+                    
+                    if (timelineRange.type === 'day') {
+                      const dayOfWeek = day.getDay();
+                      const dayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+                      return (
+                        <div key={i} className="flex-1 min-w-0" id={`gantt-header-col-${i}`}>
+                          <div className={`text-[11px] font-bold ${isToday ? 'text-black font-extrabold' : 'text-zinc-500'}`}>
+                            {format(day, 'MM/dd')}
+                          </div>
+                          <div className={`text-[10px] ${isToday ? 'text-zinc-900 font-bold' : 'text-zinc-400'}`}>
+                            {dayNames[dayOfWeek]}
+                            {isToday && <span className="ml-1 text-[8px] bg-[#1A1A1A] text-white px-1.5 py-0.2 rounded-full uppercase">今</span>}
+                          </div>
+                        </div>
+                      );
+                    } else {
+                      const isCurrentWeek = isSameWeek(new Date(), day, { weekStartsOn: 1 });
+                      return (
+                        <div key={i} className="flex-1 min-w-0" id={`gantt-header-col-${i}`}>
+                          <div className={`text-[11px] font-bold ${isCurrentWeek ? 'text-black font-extrabold' : 'text-zinc-500'}`}>
+                            W{getISOWeek(day)}
+                          </div>
+                          <div className={`text-[10px] ${isCurrentWeek ? 'text-zinc-900 font-bold' : 'text-zinc-400'}`}>
+                            {format(day, 'MM/dd')}
+                            {isCurrentWeek && <span className="ml-1 text-[8px] bg-[#1A1A1A] text-white px-1 py-0.2 rounded-full uppercase">本周</span>}
+                          </div>
+                        </div>
+                      );
+                    }
+                  })}
+                </div>
+              </div>
+
+              {/* Gantt Rows */}
+              <div className="divide-y divide-[#1A1A1A]/10 relative" id="gantt-rows-container">
+                {/* CSS Keyframe animation block for flowing dash */}
+                <style dangerouslySetInnerHTML={{ __html: `
+                  @keyframes ganttDashFlow {
+                    to {
+                      stroke-dashoffset: -16;
+                    }
+                  }
+                  .animate-gantt-dash-flow {
+                    stroke-dasharray: 6,4;
+                    animation: ganttDashFlow 1.2s linear infinite;
+                  }
+                `}} />
+
+                {groupMembers.map(assigneeId => {
+                  const assignee = members.find(m => m.id === assigneeId);
+                  const memberTasks = groupTasks.filter(t => t.assigneeId === assigneeId)
+                    .sort((a, b) => {
+                      const timeA = new Date(a.startDate || a.endDate).getTime();
+                      const timeB = new Date(b.startDate || b.endDate).getTime();
+                      return timeA - timeB;
+                    });
+                  
+                  // Compute conflicts
+                  const conflicts = detectConflicts(memberTasks);
+                  const hasAnyConflict = Object.values(conflicts).some(v => v);
+
+                  return (
+                    <div key={assigneeId} id={`gantt-row-member-${assigneeId}`} className="flex py-4 hover:bg-[#1A1A1A]/2 transition-colors rounded-lg px-2 -mx-2">
+                      {/* Left: Assignee info */}
+                      <div className="w-48 pr-4 shrink-0 flex flex-col justify-center">
+                        <div className="flex items-center gap-2.5">
+                          <img src={assignee?.avatar} alt={assignee?.name} className="w-8 h-8 rounded-full border border-[#1A1A1A]/15 object-cover bg-white" referrerPolicy="no-referrer" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold truncate text-zinc-900">{assignee?.name}</p>
+                            <p className="text-[9px] text-zinc-400 uppercase tracking-wider truncate">{assignee?.roles?.[0] || '成员'}</p>
+                          </div>
+                        </div>
+                        {hasAnyConflict && (
+                          <div className="mt-1.5">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-bold bg-amber-50 text-amber-800 border border-amber-200 shadow-sm" id={`gantt-conflict-badge-${assigneeId}`}>
+                              <AlertTriangle className="w-2.5 h-2.5 text-amber-600 shrink-0" />
+                              时间冲突
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Right: Gantt timeline lane */}
+                      <div className="flex-1 relative py-1 min-h-[48px] flex flex-col justify-center">
+                        {/* Background grid vertical lines */}
+                        <div className="absolute inset-0 flex pointer-events-none">
+                          {timelineRange.list.map((_, idx) => (
+                            <div key={idx} className="flex-1 border-r border-[#1A1A1A]/5 last:border-0" />
+                          ))}
+                        </div>
+
+                        {/* Task Bars Stack */}
+                        {memberTasks.length === 0 ? (
+                          <p className="text-[11px] text-zinc-400 italic text-center py-2 relative z-10">暂无计划任务</p>
+                        ) : (
+                          <div className="space-y-2 relative z-10" id={`gantt-bars-wrapper-${assigneeId}`}>
+                            {(() => {
+                              const visibleTasks = memberTasks.filter(task => getOverlapInfo(task) !== null);
+                              if (visibleTasks.length === 0) {
+                                  return (
+                                    <p className="text-[11px] text-zinc-400 italic text-center py-2 relative z-10">
+                                      此时间段暂无计划任务
+                                    </p>
+                                  );
+                              }
+
+                              return visibleTasks.map(task => {
+                                const overlap = getOverlapInfo(task);
+                                if (!overlap) return null;
+
+                                const { leftPercent, widthPercent, startsBefore, endsAfter } = overlap;
+                                const hasConflict = conflicts[task.id];
+                                const isCompleted = task.status === 'completed' || task.progress === 100;
+                                const isNotStarted = task.status === 'not_started' || task.progress === 0;
+
+                                // Determine background classes
+                                let barBgClass = "bg-zinc-900 text-white border border-transparent";
+                                if (isCompleted) {
+                                  barBgClass = "bg-emerald-50 text-emerald-800 border border-emerald-200 line-through opacity-75";
+                                } else if (isNotStarted) {
+                                  barBgClass = "bg-zinc-50 text-zinc-600 border border-dashed border-zinc-300";
+                                }
+
+                                // Highlight conflict
+                                if (hasConflict && !isCompleted) {
+                                  barBgClass = "bg-amber-100 text-amber-950 border border-amber-500 shadow-[0_2px_8px_rgba(245,158,11,0.15)]";
+                                }
+
+                                const sDate = task.startDate || task.endDate;
+                                const eDate = task.endDate;
+
+                                // Hover Chain Styling Calculations
+                                const isChainActive = hoveredTaskId !== null;
+                                const isCurrentlyHovered = task.id === hoveredTaskId;
+                                const isInChain = activeChain.has(task.id);
+
+                                let hoverStyles = "transition-all duration-300";
+                                if (isChainActive) {
+                                  if (isCurrentlyHovered) {
+                                    hoverStyles += " ring-2 ring-indigo-600 shadow-[0_4px_14px_rgba(99,102,241,0.4)] scale-[1.02] z-30 brightness-[0.98]";
+                                  } else if (isInChain) {
+                                    hoverStyles += " ring-2 ring-indigo-400/80 shadow-[0_2px_8px_rgba(99,102,241,0.2)] scale-[1.01] z-20 brightness-[0.98]";
+                                  } else {
+                                    hoverStyles += " opacity-25 scale-[0.98] blur-[0.2px] saturate-50";
+                                  }
+                                }
+
+                                return (
+                                  <div key={task.id} className="h-7 relative w-full" id={`gantt-row-task-${task.id}`}>
+                                    <div
+                                      style={{ left: `${leftPercent}%`, width: `${widthPercent}%` }}
+                                      onClick={() => { setSelectedTask(task); setIsTaskDetailModalOpen(true); }}
+                                      onMouseEnter={() => setHoveredTaskId(task.id)}
+                                      onMouseLeave={() => setHoveredTaskId(null)}
+                                      className={`absolute top-0 bottom-0 ${barBgClass} ${hoverStyles} rounded-lg flex items-center justify-between px-2.5 cursor-pointer text-[10px] font-medium min-w-[20px] select-none`}
+                                      id={`gantt-bar-task-${task.id}`}
+                                      title={`${task.title}\n开始: ${sDate}\n截止: ${eDate}\n进度: ${task.progress}%${hasConflict ? '\n⚠️ 时间安排与该成员的其他任务重叠' : ''}${task.dependencies?.length ? '\n🔗 前置依赖: ' + task.dependencies.length + '个任务' : ''}`}
+                                    >
+                                      <div className="flex items-center gap-1 min-w-0 flex-1">
+                                        {startsBefore && <span className="text-[9px] opacity-70 shrink-0">◀</span>}
+                                        {hasConflict && !isCompleted && <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 animate-pulse" />}
+                                        <span className="truncate">{task.title}</span>
+                                      </div>
+                                      <div className="text-[9px] opacity-75 shrink-0 ml-1.5 font-mono flex items-center gap-1">
+                                        {task.dependencies && task.dependencies.length > 0 && (
+                                          <span className="text-[9px] text-indigo-500 font-bold shrink-0">🔗</span>
+                                        )}
+                                        <span>{task.progress}%</span>
+                                        {endsAfter && <span className="ml-1 opacity-70">▶</span>}
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              });
+                            })()}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* SVG Overlay for Dependency Connection Lines */}
+                {dependencyLines.length > 0 && (
+                  <svg className="absolute inset-0 pointer-events-none w-full h-full animate-in fade-in duration-300" style={{ minHeight: '100%', zIndex: 10 }} id="gantt-dependency-svg">
+                    <defs>
+                      <marker
+                        id="gantt-arrow"
+                        viewBox="0 0 10 10"
+                        refX="8"
+                        refY="5"
+                        markerWidth="6"
+                        markerHeight="6"
+                        orient="auto"
+                      >
+                        <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="currentColor" />
+                      </marker>
+                      <marker
+                        id="gantt-arrow-active"
+                        viewBox="0 0 10 10"
+                        refX="8"
+                        refY="5"
+                        markerWidth="7"
+                        markerHeight="7"
+                        orient="auto"
+                      >
+                        <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="currentColor" />
+                      </marker>
+                    </defs>
+
+                    {dependencyLines.map((line, idx) => {
+                      let strokeColor = "rgba(161, 161, 170, 0.35)"; // Zinc 400
+                      let strokeWidth = 1.5;
+                      let marker = "url(#gantt-arrow)";
+                      let isAnimated = false;
+                      let opacity = 1.0;
+
+                      if (line.isHighlighted) {
+                        if (line.isActive) {
+                          strokeColor = "#6366f1"; // Indigo 500
+                          strokeWidth = 2.5;
+                          marker = "url(#gantt-arrow-active)";
+                          isAnimated = true;
+                        } else {
+                          opacity = 0.12; // Dim out other connections heavily to focus on the active path
+                        }
+                      } else {
+                        // Regular colored connection line
+                        strokeColor = "rgba(99, 102, 241, 0.25)";
+                      }
+
+                      return (
+                        <g key={idx} style={{ opacity, transition: 'opacity 0.25s, stroke-width 0.25s, stroke 0.25s' }}>
+                          {/* Dot at start of predecessor task bar */}
+                          <circle
+                            cx={parseFloat(line.path.split(' ')[1])}
+                            cy={parseFloat(line.path.split(' ')[2])}
+                            r={line.isActive ? 3.5 : 2.5}
+                            fill={line.isActive ? "#6366f1" : "rgba(99, 102, 241, 0.4)"}
+                          />
+                          <path
+                            d={line.path}
+                            fill="none"
+                            stroke={strokeColor}
+                            strokeWidth={strokeWidth}
+                            markerEnd={marker}
+                            className={isAnimated ? "animate-gantt-dash-flow" : ""}
+                          />
+                        </g>
+                      );
+                    })}
+                  </svg>
+                )}
+              </div>
+            </div>
+          </div>
         ) : (
-          <div className="space-y-6">
+          <div className="space-y-6" id="gantt-list-view-container">
             {groupMembers.map(assigneeId => {
               const assignee = members.find(m => m.id === assigneeId);
               // Filter assignee tasks precisely inside groupTasks
@@ -3356,7 +3993,9 @@ alter table system_settings disable row level security;
   const handleReleaseGoalSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!releaseGoalForm.title || !releaseGoalForm.groupId || !releaseGoalForm.targetMonth || !releaseGoalForm.targetDate) return;
-    const isRndLeader = isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') || (currentUser?.department === 'rnd' && currentUser?.roles.includes('组长') && currentUser?.groupId === releaseGoalForm.groupId);
+    const isLeader = currentUser?.roles.includes('组长');
+    const isRndLeader = isSystemAdmin || 
+      (currentUserPermissions.includes('EDIT_RELEASE_GOAL') && (!isLeader || (currentUser?.department === 'rnd' && currentUser?.groupId === releaseGoalForm.groupId)));
     if (!isRndLeader) {
       return;
     }
@@ -3396,7 +4035,9 @@ alter table system_settings disable row level security;
   const deleteReleaseGoal = async (id: string) => {
     const goal = releaseGoals.find(g => g.id === id);
     if (!goal) return;
-    const isRndLeader = isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') || (currentUser?.department === 'rnd' && currentUser?.roles.includes('组长') && currentUser?.groupId === goal.groupId);
+    const isLeader = currentUser?.roles.includes('组长');
+    const isRndLeader = isSystemAdmin || 
+      (currentUserPermissions.includes('EDIT_RELEASE_GOAL') && (!isLeader || (currentUser?.department === 'rnd' && currentUser?.groupId === goal.groupId)));
     if (!isRndLeader) return;
 
     try {
@@ -4141,7 +4782,7 @@ alter table system_settings disable row level security;
   const PIE_COLORS = ['#d1d5db', '#3f3f46', '#22c55e'];
 
   // R&D Release Stats Calculation
-  const rndVisibleGroupsList = groups.filter(g => g.category === 'rnd' && (isSystemAdmin || currentUserPermissions.includes('VIEW_RND') || g.id === currentUser?.groupId));
+  const rndVisibleGroupsList = groups.filter(g => g.category === 'rnd');
   const canEditMarketingGoal = isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') || (currentUser?.department === 'marketing' && currentUser?.roles.includes('组长'));
   const currentMonthReleaseGoals = releaseGoals.filter(g => g.targetMonth === selectedMonth && rndVisibleGroupsList.some(vg => vg.id === g.groupId));
   
@@ -5045,10 +5686,11 @@ alter table system_settings disable row level security;
                 </div>
 
                 <div className="flex flex-col gap-3">
-                  {releaseGoals.filter(g => g.targetMonth === selectedMonth && (isSystemAdmin || currentUserPermissions.includes('VIEW_RND') || currentUser?.groupId === g.groupId)).length > 0 ? (
-                    pruneDuplicates(releaseGoals.filter(g => g.targetMonth === selectedMonth && (isSystemAdmin || currentUserPermissions.includes('VIEW_RND') || currentUser?.groupId === g.groupId))).map(goal => {
+                  {releaseGoals.filter(g => g.targetMonth === selectedMonth).length > 0 ? (
+                    pruneDuplicates(releaseGoals.filter(g => g.targetMonth === selectedMonth)).map(goal => {
                       const group = groups.find(g => g.id === goal.groupId);
-                      const canEdit = isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') || (currentUser?.groupId === goal.groupId && currentUser?.roles.includes('组长'));
+                      const isLeader = currentUser?.roles.includes('组长');
+                      const canEdit = isSystemAdmin || (currentUserPermissions.includes('EDIT_RELEASE_GOAL') && (!isLeader || currentUser?.groupId === goal.groupId));
                       return (
                         <div key={goal.id} className="bg-white border border-[#1A1A1A]/10 p-4 rounded-2xl hover:shadow-md hover:border-[#1A1A1A]/30 transition-all duration-200 group relative cursor-pointer" onClick={() => {
                           if (!canEdit) return;
@@ -5275,10 +5917,10 @@ alter table system_settings disable row level security;
             ) : (
               <div className="space-y-8">
               {(currentView === 'dashboard' ? groups : groups.filter(g => g.category === currentView))
-                .filter(g => currentView === 'dashboard' || isSystemAdmin || (currentView === 'marketing' && currentUserPermissions.includes('VIEW_MARKETING')) || (currentView === 'rnd' && currentUserPermissions.includes('VIEW_RND')) || currentUser?.groupId === g.id)
                 .map(group => {
                 const storageKey = `${group.id}_${currentView === 'dashboard' ? selectedQuarter : selectedMonth}`;
-                const canEditGoal = isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') || (currentUser?.roles.includes('组长') && currentUser?.groupId === group.id);
+                const isLeader = currentUser?.roles.includes('组长');
+                const canEditGoal = isSystemAdmin || (currentUserPermissions.includes('EDIT_RELEASE_GOAL') && (!isLeader || currentUser?.groupId === group.id));
                 return (
                 <div key={group.id} className="space-y-3 relative group">
                   <div className="flex justify-between items-center">
@@ -5670,6 +6312,7 @@ alter table system_settings disable row level security;
                   setIsTaskDetailModalOpen={setIsTaskDetailModalOpen}
                   setTasks={setTasks}
                   currentUserPermissions={currentUserPermissions}
+                  currentWeekDate={currentWeekDate}
                 />
               </div>
             )}
@@ -5741,6 +6384,7 @@ alter table system_settings disable row level security;
                   setIsTaskDetailModalOpen={setIsTaskDetailModalOpen}
                   setTasks={setTasks}
                   currentUserPermissions={currentUserPermissions}
+                  currentWeekDate={currentWeekDate}
                 />
               </div>
             )}
@@ -6378,10 +7022,13 @@ alter table system_settings disable row level security;
                   onChange={(e) => setReleaseGoalForm({...releaseGoalForm, groupId: e.target.value})} 
                   className="w-full bg-transparent border-b border-[#1A1A1A]/30 focus:border-[#1A1A1A] outline-none py-1 text-sm font-mono pb-2"
                   required
-                  disabled={!(isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL'))}
+                  disabled={!(isSystemAdmin || (currentUserPermissions.includes('EDIT_RELEASE_GOAL') && !currentUser?.roles.includes('组长')))}
                 >
                   <option value="" disabled>--请选择小组--</option>
-                  {(isSystemAdmin || currentUserPermissions.includes('EDIT_RELEASE_GOAL') ? groups.filter(g => g.category === 'rnd') : groups.filter(g => g.id === currentUser?.groupId)).map(g => (
+                  {(isSystemAdmin || (currentUserPermissions.includes('EDIT_RELEASE_GOAL') && !currentUser?.roles.includes('组长')) 
+                    ? groups.filter(g => g.category === 'rnd') 
+                    : groups.filter(g => g.id === currentUser?.groupId)
+                  ).map(g => (
                     <option key={g.id} value={g.id}>{g.name}</option>
                   ))}
                 </select>
@@ -7949,97 +8596,201 @@ alter table system_settings disable row level security;
       )}
 
       {/* Task Detail Modal */}
-      {isTaskDetailModalOpen && selectedTask && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 pt-10 sm:p-4">
-          <div 
-            className="absolute inset-0 bg-[#F7F6F2]/80 backdrop-blur-sm"
-            onClick={() => setIsTaskDetailModalOpen(false)}
-          />
-          <div className="relative bg-white pt-8 sm:pt-6 border border-[#1A1A1A]/10 w-full max-w-2xl max-h-[90vh] overflow-hidden flex flex-col shadow-2xl animate-in zoom-in-95 duration-300">
-            <div className="flex justify-between items-center px-8 py-6 border-b border-[#1A1A1A]/5">
-              <div className="flex items-center gap-3">
-                <span className={`w-2 h-2 ${selectedTask.status === 'completed' || selectedTask.progress === 100 ? 'bg-green-500' : 'bg-amber-500'}`} />
-                <h3 className="text-[11px] uppercase tracking-[0.2em] font-bold opacity-40">行动项详情</h3>
+      {isTaskDetailModalOpen && selectedTask && (() => {
+        const member = members.find(m => m.id === selectedTask.assigneeId);
+        const groupId = member?.groupId || 'unassigned';
+        const currentGroupTasks = tasks.filter(t => {
+          if (t.id === selectedTask.id) return false;
+          const tMember = members.find(m => m.id === t.assigneeId);
+          return tMember && (tMember.groupId || 'unassigned') === groupId;
+        });
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 pt-10 sm:p-4">
+            <div 
+              className="absolute inset-0 bg-[#F7F6F2]/80 backdrop-blur-sm"
+              onClick={() => setIsTaskDetailModalOpen(false)}
+            />
+            <div className="relative bg-white pt-8 sm:pt-6 border border-[#1A1A1A]/10 w-full max-w-2xl max-h-[90vh] overflow-hidden flex flex-col shadow-2xl animate-in zoom-in-95 duration-300">
+              <div className="flex justify-between items-center px-8 py-6 border-b border-[#1A1A1A]/5">
+                <div className="flex items-center gap-3">
+                  <span className={`w-2 h-2 ${selectedTask.status === 'completed' || selectedTask.progress === 100 ? 'bg-green-500' : 'bg-amber-500'}`} />
+                  <h3 className="text-[11px] uppercase tracking-[0.2em] font-bold opacity-40">行动项详情</h3>
+                </div>
+                <button 
+                  onClick={() => setIsTaskDetailModalOpen(false)}
+                  className="opacity-40 hover:opacity-100 transition-opacity"
+                >
+                  <span className="text-xl font-light">×</span>
+                </button>
               </div>
-              <button 
-                onClick={() => setIsTaskDetailModalOpen(false)}
-                className="opacity-40 hover:opacity-100 transition-opacity"
-              >
-                <span className="text-xl font-light">×</span>
-              </button>
-            </div>
-            
-            <div className="flex-1 overflow-y-auto p-8 custom-scrollbar">
-              <div className="mb-8">
-                <h2 className={`text-3xl font-serif italic mb-6 leading-tight ${selectedTask.status === 'completed' || selectedTask.progress === 100 ? 'line-through opacity-70' : ''}`}>{selectedTask.title}</h2>
-                
-                <div className="flex flex-wrap gap-6 border-y border-[#1A1A1A]/5 py-6">
-                  <div>
-                    <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">状态</span>
-                    <span className={`text-[10px] font-bold px-2 py-1 ${selectedTask.status === 'completed' || selectedTask.progress === 100 ? 'bg-green-500/10 text-green-700' : 'bg-amber-500/10 text-amber-700'}`}>
-                      {selectedTask.status === 'completed' || selectedTask.progress === 100 ? '已验收交付' : `进行中 (${selectedTask.progress}%)`}
-                    </span>
-                  </div>
+              
+              <div className="flex-1 overflow-y-auto p-8 custom-scrollbar">
+                <div className="mb-8">
+                  <h2 className={`text-3xl font-serif italic mb-6 leading-tight ${selectedTask.status === 'completed' || selectedTask.progress === 100 ? 'line-through opacity-70' : ''}`}>{selectedTask.title}</h2>
                   
-                  <div>
-                    <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">负责人</span>
-                    <div className="flex items-center gap-2 mt-1">
-                      {members.find(m => m.id === selectedTask.assigneeId)?.avatar && (
-                        <img 
-                          src={members.find(m => m.id === selectedTask.assigneeId)?.avatar} 
-                          alt="avatar" 
-                          className="w-5 h-5 rounded-full border border-[#1A1A1A]/10 bg-white"
-                        />
-                      )}
-                      <span className="text-[12px] font-bold">
-                        {members.find(m => m.id === selectedTask.assigneeId)?.name || '未知'}
+                  <div className="flex flex-wrap gap-6 border-y border-[#1A1A1A]/5 py-6">
+                    <div>
+                      <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">状态</span>
+                      <span className={`text-[10px] font-bold px-2 py-1 ${selectedTask.status === 'completed' || selectedTask.progress === 100 ? 'bg-green-500/10 text-green-700' : 'bg-amber-500/10 text-amber-700'}`}>
+                        {selectedTask.status === 'completed' || selectedTask.progress === 100 ? '已验收交付' : `进行中 (${selectedTask.progress}%)`}
                       </span>
                     </div>
-                  </div>
-                  
-                  <div>
-                    <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">计划时间</span>
-                    <span className="text-[12px] font-mono">{selectedTask.startDate || '-'} 至 {selectedTask.endDate}</span>
+                    
+                    <div>
+                      <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">负责人</span>
+                      <div className="flex items-center gap-2 mt-1">
+                        {members.find(m => m.id === selectedTask.assigneeId)?.avatar && (
+                          <img 
+                            src={members.find(m => m.id === selectedTask.assigneeId)?.avatar} 
+                            alt="avatar" 
+                            className="w-5 h-5 rounded-full border border-[#1A1A1A]/10 bg-white"
+                          />
+                        )}
+                        <span className="text-[12px] font-bold">
+                          {members.find(m => m.id === selectedTask.assigneeId)?.name || '未知'}
+                        </span>
+                      </div>
+                    </div>
+                    
+                    <div>
+                      <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">计划时间</span>
+                      <span className="text-[12px] font-mono">{selectedTask.startDate || '-'} 至 {selectedTask.endDate}</span>
+                    </div>
+
+                    <div>
+                      <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">实际时间</span>
+                      <span className="text-[12px] font-mono">{selectedTask.actualStartDate || '-'} 至 {selectedTask.actualEndDate || '-'}</span>
+                    </div>
+                    
+                    <div>
+                      <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">预计进度</span>
+                      <span className="text-[12px] font-mono">{selectedTask.plannedProgress !== undefined ? `${selectedTask.plannedProgress}%` : '-'}</span>
+                    </div>
+                    
+                    <div>
+                      <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">所属项目</span>
+                      <span className="text-[12px] font-bold">{selectedTask.projectName || '无'}</span>
+                    </div>
                   </div>
 
-                  <div>
-                    <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">实际时间</span>
-                    <span className="text-[12px] font-mono">{selectedTask.actualStartDate || '-'} 至 {selectedTask.actualEndDate || '-'}</span>
-                  </div>
-                  
-                  <div>
-                    <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">预计进度</span>
-                    <span className="text-[12px] font-mono">{selectedTask.plannedProgress !== undefined ? `${selectedTask.plannedProgress}%` : '-'}</span>
-                  </div>
-                  
-                  <div>
-                    <span className="block text-[9px] uppercase tracking-widest font-bold opacity-30 mb-2">所属项目</span>
-                    <span className="text-[12px] font-bold">{selectedTask.projectName || '无'}</span>
+                  {selectedTask.outcome && (
+                    <div className="mt-8">
+                      <h4 className="text-[10px] uppercase tracking-widest font-bold opacity-30 mb-4 flex items-center gap-2">
+                        <span className="w-1 h-1 bg-[#1A1A1A]"></span> 产出成果
+                      </h4>
+                      <div className="bg-[#1A1A1A]/5 p-6 border border-[#1A1A1A]/10 text-sm font-serif leading-relaxed line-break-anywhere whitespace-pre-wrap [&>p]:m-0" dangerouslySetInnerHTML={{ __html: selectedTask.outcome }} />
+                    </div>
+                  )}
+
+                  {/* Predecessor Dependencies Section */}
+                  <div className="mt-8 border-t border-[#1A1A1A]/5 pt-8">
+                    <h4 className="text-[10px] uppercase tracking-widest font-bold opacity-40 mb-4 flex items-center gap-2">
+                      <span className="w-1.5 h-1.5 rounded-full bg-indigo-500"></span> 前置依赖任务 (甘特图关系链)
+                    </h4>
+                    
+                    <div className="space-y-2 mb-4">
+                      {!selectedTask.dependencies || selectedTask.dependencies.length === 0 ? (
+                        <p className="text-xs text-zinc-400 italic">暂无前置依赖任务</p>
+                      ) : (
+                        <div className="flex flex-wrap gap-2">
+                          {selectedTask.dependencies.map(depId => {
+                            const depTask = tasks.find(t => t.id === depId);
+                            if (!depTask) return null;
+                            return (
+                              <span key={depId} className="inline-flex items-center gap-1.5 px-3 py-1 bg-indigo-50 text-indigo-700 border border-indigo-100 rounded-full text-xs font-medium transition-all hover:bg-indigo-100">
+                                <span>{depTask.title}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const updatedTask = {
+                                      ...selectedTask,
+                                      dependencies: selectedTask.dependencies?.filter(id => id !== depId) || []
+                                    };
+                                    apiService.saveTask(updatedTask);
+                                    setTasks(prev => prev.map(t => t.id === selectedTask.id ? updatedTask : t));
+                                    setSelectedTask(updatedTask);
+                                    window.showToast?.('移除前置依赖成功', 'success');
+                                  }}
+                                  className="hover:text-red-600 transition-colors ml-1 font-bold text-sm"
+                                  title="移除依赖"
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {currentGroupTasks.length > 0 && (
+                      <div className="flex items-center gap-2 mt-3">
+                        <select
+                          id="add-dependency-select"
+                          className="bg-white border border-zinc-200 focus:border-[#1A1A1A] rounded-lg px-3 py-1.5 text-xs outline-none max-w-xs flex-1"
+                          defaultValue=""
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (!val) return;
+                            
+                            const currentDeps = selectedTask.dependencies || [];
+                            if (currentDeps.includes(val)) {
+                              window.showToast?.('该依赖已存在', 'warning');
+                              e.target.value = "";
+                              return;
+                            }
+
+                            // Recursive Circular Dependency Check
+                            const isCircular = (taskId: string, targetId: string): boolean => {
+                              const task = tasks.find(t => t.id === taskId);
+                              if (!task || !task.dependencies) return false;
+                              if (task.dependencies.includes(targetId)) return true;
+                              return task.dependencies.some(depId => isCircular(depId, targetId));
+                            };
+
+                            if (isCircular(val, selectedTask.id)) {
+                              window.showToast?.('⚠️ 无法添加：该依赖会导致循环引用 (两个任务相互依赖)', 'error');
+                              e.target.value = "";
+                              return;
+                            }
+
+                            const updatedTask = {
+                              ...selectedTask,
+                              dependencies: [...currentDeps, val]
+                            };
+                            apiService.saveTask(updatedTask);
+                            setTasks(prev => prev.map(t => t.id === selectedTask.id ? updatedTask : t));
+                            setSelectedTask(updatedTask);
+                            window.showToast?.('添加前置依赖成功', 'success');
+                            e.target.value = "";
+                          }}
+                        >
+                          <option value="" disabled>-- 选择任务以添加前置依赖 --</option>
+                          {currentGroupTasks
+                            .filter(t => !(selectedTask.dependencies || []).includes(t.id))
+                            .map(t => (
+                              <option key={t.id} value={t.id}>{t.title} ({members.find(m => m.id === t.assigneeId)?.name || '未知'})</option>
+                            ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
                 </div>
-
-                {selectedTask.outcome && (
-                  <div className="mt-8">
-                    <h4 className="text-[10px] uppercase tracking-widest font-bold opacity-30 mb-4 flex items-center gap-2">
-                      <span className="w-1 h-1 bg-[#1A1A1A]"></span> 产出成果
-                    </h4>
-                    <div className="bg-[#1A1A1A]/5 p-6 border border-[#1A1A1A]/10 text-sm font-serif leading-relaxed line-break-anywhere whitespace-pre-wrap [&>p]:m-0" dangerouslySetInnerHTML={{ __html: selectedTask.outcome }} />
-                  </div>
-                )}
+              </div>
+              
+              <div className="px-6 py-4 sm:p-8 border-t border-[#1A1A1A]/5 flex justify-end pb-[calc(env(safe-area-inset-bottom)+16px)] sm:pb-8 bg-gray-50/50">
+                <button 
+                  onClick={() => setIsTaskDetailModalOpen(false)}
+                  className="text-[10px] font-bold uppercase tracking-widest bg-[#1A1A1A] text-white px-8 py-3 hover:bg-black transition-all active:translate-y-0.5 shadow-lg"
+                >
+                  确认并关闭
+                </button>
               </div>
             </div>
-            
-            <div className="px-6 py-4 sm:p-8 border-t border-[#1A1A1A]/5 flex justify-end pb-[calc(env(safe-area-inset-bottom)+16px)] sm:pb-8 bg-gray-50/50">
-              <button 
-                onClick={() => setIsTaskDetailModalOpen(false)}
-                className="text-[10px] font-bold uppercase tracking-widest bg-[#1A1A1A] text-white px-8 py-3 hover:bg-black transition-all active:translate-y-0.5 shadow-lg"
-              >
-                确认并关闭
-              </button>
-            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Outcome Detail Modal */}
       {isOutcomeDetailModalOpen && selectedOutcome && (
